@@ -5,7 +5,8 @@
 Lumina is a focused image viewer for 64-bit Windows 10 and 11. Double-click an
 image or drop it into Lumina to open it full screen. The left and right buttons
 stay visible as you move through images in the same folder. **Esc** and the
-close button exit Lumina.
+close button exit Lumina. While viewing an image, a 50% transparent black
+backdrop lets the desktop show through around it.
 
 [Download Lumina Setup from GitHub Releases](https://github.com/magicbf/Lumina/releases/latest)
 

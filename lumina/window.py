@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt6.QtCore import QByteArray, QPoint, QSettings, Qt, QTimer
+from PyQt6.QtCore import QByteArray, QEvent, QPoint, QSettings, Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMainWindow,
     QProgressBar,
+    QSizeGrip,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -30,9 +31,31 @@ from .ui import AboutDialog, Divider, DropOverlay, ElideLabel, add_action, make_
 from .updates import UpdateController
 
 
+class ViewerHeader(QFrame):
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        window = self.window()
+        if event.button() == Qt.MouseButton.LeftButton and not window.isFullScreen():
+            handle = window.windowHandle()
+            if handle is not None and handle.startSystemMove():
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        window = self.window()
+        if event.button() == Qt.MouseButton.LeftButton and not window.isFullScreen():
+            window._toggle_maximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+                            | Qt.WindowType.WindowMinMaxButtonsHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowTitle("Lumina")
         self.setMinimumSize(580, 360)
         self.resize(1060, 690)
@@ -59,13 +82,14 @@ class MainWindow(QMainWindow):
             self._welcome_hint.setText("No image found. Choose an image to open.")
 
     def _build_ui(self) -> None:
-        shell = QFrame()
-        shell.setObjectName("viewerShell")
-        self.setCentralWidget(shell)
-        layout = QVBoxLayout(shell)
+        self._shell = QFrame()
+        self._shell.setObjectName("viewerShell")
+        self.setCentralWidget(self._shell)
+        layout = QVBoxLayout(self._shell)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(self._build_header())
+        self._header = self._build_header()
+        layout.addWidget(self._header)
 
         self._pages = QStackedWidget()
         self._pages.addWidget(self._build_welcome())
@@ -74,16 +98,17 @@ class MainWindow(QMainWindow):
         self._footer = self._build_footer()
         self._footer.hide()
         layout.addWidget(self._footer)
+        self._size_grip = QSizeGrip(self._shell)
         self._drop = DropOverlay(self)
 
     def _build_header(self) -> QWidget:
-        header = QFrame()
+        header = ViewerHeader()
         header.setObjectName("viewerHeader")
         header.setFixedHeight(64)
         row = QHBoxLayout(header)
         row.setContentsMargins(24, 0, 19, 0)
         row.setSpacing(11)
-        row.addWidget(LogoMark(30))
+        row.addWidget(LogoMark(20, opacity=0.65))
         brand = QLabel("Lumina")
         brand.setObjectName("viewerBrand")
         row.addWidget(brand)
@@ -112,6 +137,12 @@ class MainWindow(QMainWindow):
         self._options = PillButton("Options", chevron=True, height=33)
         self._options.clicked.connect(self._show_options)
         row.addWidget(self._options)
+        self._minimize = IconButton("min", size=34, tooltip="Minimize")
+        self._minimize.clicked.connect(self.showMinimized)
+        row.addWidget(self._minimize)
+        self._maximize = IconButton("max", size=34, tooltip="Maximize")
+        self._maximize.clicked.connect(self._toggle_maximized)
+        row.addWidget(self._maximize)
         self._close = IconButton("close", size=36, danger=True, tooltip="Close Lumina (Esc)")
         self._close.clicked.connect(self.close)
         row.addWidget(self._close)
@@ -277,6 +308,11 @@ class MainWindow(QMainWindow):
             first = paths[0]
         had_image = bool(self._paths)
         self._paths = sorted(dict.fromkeys(paths), key=lambda path: path.name.casefold())
+        if not had_image:
+            self._shell.setProperty("viewing", True)
+            self._shell.style().unpolish(self._shell)
+            self._shell.style().polish(self._shell)
+            self._shell.update()
         self._pages.setCurrentIndex(1)
         self._footer.show()
         self._title_rule.show()
@@ -375,6 +411,29 @@ class MainWindow(QMainWindow):
             self._was_maximized = self.isMaximized()
             self._settings.setValue("viewerGeometry", self.saveGeometry())
             self.showFullScreen()
+
+    def _toggle_maximized(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "_maximize"):
+            self._minimize.setVisible(not self.isFullScreen())
+            self._maximize.setVisible(not self.isFullScreen())
+            maximized = self.isMaximized()
+            label = "Restore" if maximized else "Maximize"
+            self._maximize.set_icon("restore" if maximized else "max")
+            self._maximize.setToolTip(label)
+            self._maximize.setAccessibleName(label)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "_size_grip"):
+            grip = self._size_grip
+            grip.move(self.width() - grip.width(), self.height() - grip.height())
 
     @staticmethod
     def _dropped_paths(mime) -> list[Path]:

@@ -44,6 +44,9 @@ QFrame#viewerShell {
     background: qradialgradient(cx: 0.5, cy: 0.44, fx: 0.5, fy: 0.44, radius: 0.78,
                                 stop: 0 #152733, stop: 0.62 $INK, stop: 1 #070F17);
 }
+QFrame#viewerShell[viewing="true"] {
+    background: rgba(0, 0, 0, 128);
+}
 QFrame#viewerHeader {
     background: $SURFACE;
     border-bottom: 1px solid #263D47;
@@ -58,7 +61,7 @@ QFrame#edgeControl {
     border: 1px solid #304A56;
     border-radius: 14px;
 }
-QLabel#viewerBrand { font-size: 18px; font-weight: 600; }
+QLabel#viewerBrand { color: $TEXT_DIM; font-size: 14px; font-weight: 600; }
 QLabel#viewerFilename { font-size: 14px; font-weight: 600; }
 QLabel#viewerSecondary { color: $TEXT_DIM; font-size: 11px; }
 QLabel#viewerPosition { color: $TEXT; font-size: 12px; }

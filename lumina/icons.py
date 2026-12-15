@@ -278,13 +278,15 @@ def make_app_icon() -> QIcon:
 class LogoMark(QWidget):
     """Lumina's translucent brand mark at the requested display size."""
 
-    def __init__(self, size: int = 26, parent: QWidget | None = None) -> None:
+    def __init__(self, size: int = 26, parent: QWidget | None = None, *, opacity: float = 1.0) -> None:
         super().__init__(parent)
         self._icon = make_app_icon()
+        self._opacity = opacity
         self.setFixedSize(size, size)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
+        painter.setOpacity(self._opacity)
         self._icon.paint(painter, self.rect())
 
 
