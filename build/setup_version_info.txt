@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=(2, 0, 0, 0),
+    prodvers=(2, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'Lumina'),
           StringStruct('FileDescription', 'Lumina Setup'),
-          StringStruct('FileVersion', '1.0.0.0'),
+          StringStruct('FileVersion', '2.0.0.0'),
           StringStruct('InternalName', 'Lumina'),
           StringStruct('LegalCopyright', 'Lumina'),
-          StringStruct('OriginalFilename', 'Setup.exe'),
+          StringStruct('OriginalFilename', 'Lumina-Setup.exe'),
           StringStruct('ProductName', 'Lumina'),
-          StringStruct('ProductVersion', '1.0.0.0')
+          StringStruct('ProductVersion', '2.0.0.0')
         ]
       )
     ]),

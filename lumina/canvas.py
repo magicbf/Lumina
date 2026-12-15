@@ -1,9 +1,8 @@
 """The zoomable / pannable image surface used by the full-screen viewer.
 
 Photos are decoded on a worker thread (never on the UI thread), the neighbours
-of the current photo are decoded ahead of time, and while a photo is still
-loading the canvas shows its already-cached gallery thumbnail so navigation
-feels instant.  Large photos also get a screen-sized preview so that fitting
+of the current photo are decoded ahead of time. Large photos get a
+screen-sized preview so that fitting
 and fading them is cheap; the full-resolution pixels are only used once you
 zoom in far enough to need them.
 """
@@ -39,15 +38,12 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QWidget
 
-from .formats import decode_pillow
+from .formats import decode_pillow, decode_raw
+from .image_types import RAW_SUFFIXES
 
 ANIMATED_SUFFIXES = {".gif", ".webp"}
 
-SIDE_MARGIN = 52.0
-TOP_MARGIN = 76.0
-BOTTOM_MARGIN = 92.0
-
-MIN_ZOOM = 1.0
+MIN_ZOOM = 0.125
 MAX_ZOOM = 20.0
 
 CACHE_BYTES = 320 * 1024 * 1024
@@ -90,11 +86,11 @@ class _LoadJob(QRunnable):
         preview = QImage()
         try:
             if self._path in self._owner._wanted:
-                reader = QImageReader(self._path)
-                reader.setAutoTransform(True)
-                full = reader.read()
+                full = decode_raw(self._path) if os.path.splitext(self._path)[1].lower() in RAW_SUFFIXES else QImage()
                 if full.isNull():
-                    full = QImage(self._path)
+                    reader = QImageReader(self._path)
+                    reader.setAutoTransform(True)
+                    full = reader.read()
                 if full.isNull():
                     full = decode_pillow(self._path)
                 if not full.isNull():
@@ -138,7 +134,6 @@ def _screen_edge() -> int:
 
 class ImageCanvas(QWidget):
     zoomChanged = pyqtSignal(int)
-    activity = pyqtSignal()
     imageLoaded = pyqtSignal(bool)  # the current photo finished loading (ok?)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -151,19 +146,15 @@ class ImageCanvas(QWidget):
         self._state = "empty"  # empty | loading | ready | failed
         self._full: QPixmap | None = None
         self._preview: QPixmap | None = None
-        self._placeholder: QPixmap | None = None
         self._img_size = (0, 0)
         self._movie: QMovie | None = None
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
-        self._appear = 1.0
         self._fade = 1.0
         self._fade_anim: QVariantAnimation | None = None
-        self._fade_started = False
         self._dragging = False
         self._drag_from = QPointF()
         self._pan_from = QPointF()
-        self._cursor_hidden = False
         self._painted = QRectF()
 
         # While the user is zooming or panning a huge photo we draw it with the
@@ -198,18 +189,18 @@ class ImageCanvas(QWidget):
     def set_image(
         self,
         path: str,
-        placeholder: QPixmap | None = None,
         prefetch: list[str] | tuple[str, ...] = (),
     ) -> None:
         """Show *path*.  Returns immediately; watch :attr:`imageLoaded`."""
         self._stop_movie()
         self._path = path
-        self._full = self._preview = self._placeholder = None
+        self._full = self._preview = None
         self._img_size = (0, 0)
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
         self._painted = QRectF()
-        self._fade_started = False
+        if self._fade_anim is not None:
+            self._fade_anim.stop()
         self._state = "loading"
 
         movie_ok = False
@@ -238,9 +229,6 @@ class ImageCanvas(QWidget):
                 self._cache.move_to_end(path)
                 self._apply(entry)
             else:
-                if placeholder is not None and not placeholder.isNull():
-                    self._placeholder = placeholder
-                    self._img_size = self._estimate_size(path, placeholder)
                 self._request(path, priority=2)
 
         for extra in prefetch:
@@ -251,7 +239,7 @@ class ImageCanvas(QWidget):
             ):
                 self._request(extra, priority=1)
 
-        if self._state != "loading" or self._placeholder is not None:
+        if self._state == "ready":
             self._play_fade()
         self.zoomChanged.emit(self.zoom_percent())
         self._update_cursor()
@@ -262,27 +250,16 @@ class ImageCanvas(QWidget):
     def release(self) -> None:
         """Drop decoded photos (the viewer was closed)."""
         self._wanted = frozenset()
+        self._pool.clear()
+        self._settle.stop()
+        if self._fade_anim is not None:
+            self._fade_anim.stop()
         self._cache.clear()
         self._cache_bytes = 0
-        self._full = self._preview = self._placeholder = None
+        self._full = self._preview = None
         self._state = "empty"
         self._path = None
         self._stop_movie()
-
-    @staticmethod
-    def _estimate_size(path: str, placeholder: QPixmap) -> tuple[int, int]:
-        """Real photo size from its header, oriented like the thumbnail."""
-        width, height = placeholder.width(), placeholder.height()
-        try:
-            size = QImageReader(path).size()
-            if size.isValid() and size.width() > 0 and size.height() > 0:
-                w, h = size.width(), size.height()
-                if (w >= h) != (width >= height):
-                    w, h = h, w
-                return (w, h)
-        except Exception:
-            pass
-        return (width, height)
 
     def _request(self, path: str, priority: int) -> None:
         if path in self._pending:
@@ -292,6 +269,8 @@ class ImageCanvas(QWidget):
 
     def _on_loaded(self, path: str, full, preview) -> None:
         self._pending.discard(path)
+        if path not in self._wanted:
+            return
         if full is None:  # skipped: it was not wanted when the worker got to it
             if path in self._wanted and path not in self._cache:
                 # ...but it is wanted again now (user navigated back): redo it.
@@ -301,7 +280,6 @@ class ImageCanvas(QWidget):
             self._failed.add(path)
             if path == self._path and self._state == "loading":
                 self._state = "failed"
-                self._placeholder = None
                 self.update()
                 self.imageLoaded.emit(False)
             return
@@ -324,20 +302,15 @@ class ImageCanvas(QWidget):
 
         if path == self._path and self._state == "loading" and self._movie is None:
             self._apply(entry)
-            self._placeholder_done()
+            self._play_fade()
             self.zoomChanged.emit(self.zoom_percent())
             self._update_cursor()
             self.update()
             self.imageLoaded.emit(True)
 
-    def _placeholder_done(self) -> None:
-        if not self._fade_started:
-            self._play_fade()
-
     def _apply(self, entry: _Entry) -> None:
         self._full = entry.full
         self._preview = entry.preview
-        self._placeholder = None
         self._img_size = (entry.full.width(), entry.full.height())
         self._state = "ready"
         self._clamp_pan()
@@ -353,6 +326,7 @@ class ImageCanvas(QWidget):
             except Exception:
                 pass
             self._movie.stop()
+            self._movie.setFileName("")
             self._movie.deleteLater()
             self._movie = None
 
@@ -376,12 +350,7 @@ class ImageCanvas(QWidget):
         return self._img_size
 
     def _avail(self) -> QRectF:
-        return QRectF(
-            SIDE_MARGIN,
-            TOP_MARGIN,
-            max(40.0, self.width() - SIDE_MARGIN * 2),
-            max(40.0, self.height() - TOP_MARGIN - BOTTOM_MARGIN),
-        )
+        return QRectF(self.rect()).adjusted(2, 2, -2, -2)
 
     def _fit_scale(self) -> float:
         w, h = self._source_size()
@@ -389,7 +358,7 @@ class ImageCanvas(QWidget):
             return 1.0
         avail = self._avail()
         scale = min(avail.width() / w, avail.height() / h)
-        return max(0.01, min(scale, 4.0))
+        return max(0.001, min(scale, 1.0))
 
     def _scale(self) -> float:
         return self._fit_scale() * self._zoom
@@ -442,19 +411,14 @@ class ImageCanvas(QWidget):
         self._invalidate()
 
     def actual_size(self) -> None:
-        fit = self._fit_scale()
-        self._zoom = max(MIN_ZOOM, min(MAX_ZOOM, 1.0 / fit if fit > 0 else 1.0))
         self._pan = QPointF(0.0, 0.0)
-        self.zoomChanged.emit(self.zoom_percent())
-        self._update_cursor()
-        self._invalidate()
+        self.set_zoom_percent(100)
 
     def set_zoom_percent(self, percent: float) -> None:
         fit = self._fit_scale()
         zoom = (percent / 100.0) / fit if fit > 0 else 1.0
-        self._zoom = max(MIN_ZOOM, min(MAX_ZOOM, zoom))
-        if self._zoom <= MIN_ZOOM + 1e-6:
-            self._pan = QPointF(0.0, 0.0)
+        self._zoom = max(MIN_ZOOM, min(max(MAX_ZOOM, 4.0 / fit), zoom))
+        self._clamp_pan()
         self.zoomChanged.emit(self.zoom_percent())
         self._update_cursor()
         self._invalidate()
@@ -466,10 +430,10 @@ class ImageCanvas(QWidget):
     def _zoom_at(self, zoom: float, anchor: QPointF) -> None:
         if self._source_size()[0] <= 0:
             return
-        new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, zoom))
+        fit = self._fit_scale()
+        new_zoom = max(MIN_ZOOM, min(max(MAX_ZOOM, 4.0 / fit), zoom))
         if abs(new_zoom - self._zoom) < 1e-6:
             return
-        fit = self._fit_scale()
         old_scale = fit * self._zoom
         new_scale = fit * new_zoom
         centre = QPointF(self.width() / 2, self.height() / 2)
@@ -504,7 +468,7 @@ class ImageCanvas(QWidget):
     def _play_fade(self) -> None:
         if self._fade_anim is not None:
             self._fade_anim.stop()
-        self._fade_started = True
+            self._fade_anim.deleteLater()
         self._fade = 0.0
         anim = QVariantAnimation(self)
         anim.setDuration(180)
@@ -519,19 +483,9 @@ class ImageCanvas(QWidget):
         self._fade = float(value)
         self._invalidate()
 
-    def set_appear(self, value: float) -> None:
-        self._appear = value
-        self._invalidate()
-
     # -- input --------------------------------------------------------------
-    def _set_cursor_hidden(self, hidden: bool) -> None:
-        self._cursor_hidden = hidden
-        self._update_cursor()
-
     def _update_cursor(self) -> None:
-        if self._cursor_hidden:
-            self.setCursor(Qt.CursorShape.BlankCursor)
-        elif self._dragging:
+        if self._dragging:
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
         elif self.can_pan():
             self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -539,7 +493,6 @@ class ImageCanvas(QWidget):
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        self.activity.emit()
         if event.button() == Qt.MouseButton.LeftButton and self.can_pan():
             self._dragging = True
             self._drag_from = event.position()
@@ -547,7 +500,6 @@ class ImageCanvas(QWidget):
             self._update_cursor()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        self.activity.emit()
         if self._dragging:
             delta = event.position() - self._drag_from
             self._pan = self._pan_from + delta
@@ -559,23 +511,20 @@ class ImageCanvas(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
             self._update_cursor()
-        self.activity.emit()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.MouseButton.LeftButton:
             return
-        if self._zoom <= MIN_ZOOM + 1e-6:
+        if abs(self._zoom - 1.0) < 1e-6:
             self.actual_size()
         else:
             self.fit()
-        self.activity.emit()
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         delta = event.angleDelta().y()
         if delta == 0:
             return
         self._zoom_at(self._zoom * (1.0019 ** delta), event.position())
-        self.activity.emit()
 
     # -- painting -----------------------------------------------------------
     def _paint_source(self, target_width: float) -> tuple[QPixmap | None, bool]:
@@ -583,7 +532,7 @@ class ImageCanvas(QWidget):
         if self._movie is not None:
             return self._frame_pixmap(), False
         if self._full is None:
-            return self._placeholder, False
+            return None, False
         preview = self._preview
         if preview is not None:
             needed = target_width * self.devicePixelRatioF()
@@ -603,20 +552,9 @@ class ImageCanvas(QWidget):
         fast = is_full and self._interacting
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not fast)
 
-        grow = 0.965 + 0.035 * max(0.0, min(1.0, self._appear))
-        if grow < 1.0:
-            centre = rect.center()
-            rect = QRectF(
-                centre.x() - rect.width() * grow / 2,
-                centre.y() - rect.height() * grow / 2,
-                rect.width() * grow,
-                rect.height() * grow,
-            )
-
-        p.setOpacity(max(0.0, min(1.0, self._fade * self._appear)))
+        p.setOpacity(self._fade)
         p.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
 
-        p.setOpacity(self._appear)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         pen = QPen(QColor(255, 255, 255, 34))
         pen.setWidthF(1.0)

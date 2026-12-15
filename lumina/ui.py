@@ -1,4 +1,4 @@
-"""Shared chrome widgets: dividers, wordmark, menus, drop overlay, about box."""
+"""Small widgets shared by the viewer's controls and dialogs."""
 
 from __future__ import annotations
 
@@ -7,10 +7,8 @@ from PyQt6.QtGui import (
     QAction,
     QColor,
     QFont,
-    QLinearGradient,
     QPainter,
     QPen,
-    QTextOption,
 )
 from PyQt6.QtWidgets import (
     QDialog,
@@ -25,7 +23,7 @@ from PyQt6.QtWidgets import (
 
 from . import __version__
 from .icons import LogoMark, PillButton, make_app_icon
-from .theme import ACCENT, ACCENT_BRIGHT, INK, SURFACE, TEXT, TEXT_DIM, TEXT_FAINT
+from .theme import ACCENT, SURFACE, TEXT, TEXT_DIM, TEXT_FAINT
 
 
 class ElideLabel(QLabel):
@@ -86,7 +84,7 @@ class DropOverlay(QWidget):
         rect = QRectF(self.rect()).adjusted(14, 14, -14, -14)
 
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(8, 9, 12, 225))
+        p.setBrush(QColor(9, 20, 29, 232))
         p.drawRoundedRect(rect, 16, 16)
 
         pen = QPen(QColor(ACCENT), 1.6, Qt.PenStyle.DashLine)
@@ -114,7 +112,7 @@ class DropOverlay(QWidget):
         p.drawText(
             rect.adjusted(0, 22, 0, 22),
             Qt.AlignmentFlag.AlignCenter,
-            "images, or a folder of images",
+            "An image or a selection of images",
         )
         p.end()
 
@@ -181,9 +179,8 @@ class AboutDialog(QDialog):
         layout.addSpacing(14)
 
         blurb = QLabel(
-            "A quiet place for your pictures.\n"
-            "Full-screen viewing over a translucent glass veil, "
-            "with drag, drop and keyboard navigation."
+            "Image viewer for Windows. Use the arrow keys to move "
+            "between pictures and Esc to close."
         )
         blurb.setWordWrap(True)
         blurb.setAlignment(Qt.AlignmentFlag.AlignCenter)

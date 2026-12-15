@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.build-deps/
+.build-venv/
+dist/
+build/pyinstaller*/
+build/*.spec
+build/*.obj
+build/*.lib
+build/*.exp

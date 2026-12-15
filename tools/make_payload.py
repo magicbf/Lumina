@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "dist" / "Lumina"
-OUT = ROOT / "dist" / "payload.zip"
+DIST = ROOT / os.environ.get("LUMINA_DIST", "dist")
+SRC = DIST / "Lumina"
+OUT = DIST / "payload.zip"
 
 
 def main() -> int:

@@ -2,6 +2,8 @@
 rem Build dist\Lumina-Setup.exe: the branded installer with the app packed inside.
 setlocal
 cd /d "%~dp0"
+if not defined LUMINA_DIST set "LUMINA_DIST=dist"
+for %%D in ("%LUMINA_DIST%") do set "LUMINA_DIST=%%~fD"
 
 call "%~dp0build_exe.bat" || exit /b 1
 
@@ -13,9 +15,10 @@ python -m PyInstaller ^
   --noconfirm --onefile --windowed ^
   --name Lumina-Setup ^
   --icon "%~dp0assets\lumina.ico" ^
+  --add-data "%~dp0assets\lumina-logo.png;assets" ^
   --version-file "%~dp0build\setup_version_info.txt" ^
-  --add-data "%~dp0dist\payload.zip;." ^
-  --distpath "dist" ^
+  --add-data "%LUMINA_DIST%\payload.zip;." ^
+  --distpath "%LUMINA_DIST%" ^
   --workpath "build\pyinstaller-setup" ^
   --specpath "build" ^
   --exclude-module tkinter ^
@@ -27,7 +30,7 @@ python -m PyInstaller ^
   setup_main.py || goto :error
 
 echo.
-echo   dist\Lumina-Setup.exe
+echo   %LUMINA_DIST%\Lumina-Setup.exe
 echo.
 goto :eof
 

@@ -53,6 +53,7 @@ from .. import __version__, native
 from ..icons import IconButton, PillButton, make_app_icon, mix
 from ..theme import (
     ACCENT,
+    APRICOT,
     INK,
     SURFACE,
     TEXT,
@@ -66,7 +67,7 @@ from . import ops
 WIDTH, HEIGHT = 820, 540
 LEFT_W = 278
 RADIUS = 18.0
-LOGO_A, LOGO_B = QColor("#93ACFF"), QColor("#A489FF")  # the lens mark's gradient
+LOGO_A, LOGO_B = QColor(ACCENT), QColor(APRICOT)
 
 PAGE_OPTIONS, PAGE_PROGRESS, PAGE_DONE, PAGE_ERROR = range(4)
 
@@ -357,10 +358,12 @@ QLineEdit:focus {{ border: 1px solid {ACCENT}; }}
 
 
 class Wizard(QWidget):
-    def __init__(self, uninstall: bool = False, install_dir: Path | None = None) -> None:
+    def __init__(self, uninstall: bool = False, install_dir: Path | None = None,
+                 upgrade: ops.InstallOptions | None = None) -> None:
         super().__init__()
         self._uninstall = uninstall
         self._dir = install_dir
+        self._upgrade = upgrade
         self._worker: Worker | None = None
         self._busy = False
         self._exe: Path | None = None
@@ -374,7 +377,7 @@ class Wizard(QWidget):
         self.setFixedSize(WIDTH, HEIGHT)
         self.setWindowTitle("Lumina Uninstall" if uninstall else "Lumina Setup")
         self.setWindowIcon(make_app_icon())
-        self._logo = make_app_icon(256).pixmap(168, 168)
+        self._logo = make_app_icon().pixmap(168, 168)
 
         self.stack = QStackedWidget(self)
         self.stack.setGeometry(LEFT_W, 0, WIDTH - LEFT_W, HEIGHT)
@@ -418,11 +421,20 @@ class Wizard(QWidget):
             )
             lay.addSpacing(26)
             self.chk_settings = CheckRow(
-                "Also delete my settings", "Sort order, thumbnail size, recent folders and logs", False
+                "Also delete my settings", "Window preferences, update settings and logs", False
             )
             lay.addWidget(self.chk_settings)
             lay.addStretch(1)
             lay.addLayout(self._buttons("Cancel", "Uninstall", self.close, self._start))
+            return page
+
+        if self._upgrade:
+            lay.addWidget(_label(f"Update to Lumina {__version__}", 26, TEXT, 600))
+            lay.addSpacing(10)
+            lay.addWidget(_label(f"Install the new version in {self._upgrade.directory}.",
+                                  13, TEXT_DIM, wrap=True))
+            lay.addStretch(1)
+            lay.addLayout(self._buttons("Cancel", "Update", self.close, self._start))
             return page
 
         lay.addWidget(_label("Install Lumina", 26, "#F4F6FC", 600))
@@ -556,6 +568,10 @@ class Wizard(QWidget):
             remove_settings = self.chk_settings.isChecked()
             self._removal_dir = directory
             job = lambda cb: ops.uninstall(directory, remove_settings, cb)  # noqa: E731
+        elif self._upgrade:
+            options = self._upgrade
+            self._associate = options.associate and ops.legacy_associations_present()
+            job = lambda cb: ops.install(options, cb)  # noqa: E731
         else:
             text = self.path_edit.text().strip().strip('"')
             if not text or not Path(text).expanduser().is_absolute():
@@ -605,8 +621,8 @@ class Wizard(QWidget):
                 self.done_text.setText(
                     f"Installed to {self._exe.parent if self._exe else ''}.\n"
                     + (
-                        "When you finish, Windows opens Default apps — choose Lumina "
-                        "there to make it your picture viewer."
+                        "When you finish, Windows opens Default apps. Choose Lumina "
+                        "for your image types to enable their Explorer names."
                         if self._associate
                         else ""
                     )
@@ -663,8 +679,8 @@ class Wizard(QWidget):
         # ---- brand panel -----------------------------------------------------
         panel = QRectF(0, 0, LEFT_W, HEIGHT)
         base = QLinearGradient(panel.topLeft(), panel.bottomRight())
-        base.setColorAt(0.0, QColor("#141838"))
-        base.setColorAt(1.0, QColor("#0C0E1E"))
+        base.setColorAt(0.0, QColor("#19333E"))
+        base.setColorAt(1.0, QColor(INK))
         p.fillRect(panel, base)
 
         a, b = math.sin(self._phase), math.cos(self._phase * 0.8)
@@ -674,7 +690,7 @@ class Wizard(QWidget):
         ):
             glow = QRadialGradient(centre, radius)
             c0, c1 = QColor(colour), QColor(colour)
-            c0.setAlpha(120)
+            c0.setAlpha(56)
             c1.setAlpha(0)
             glow.setColorAt(0.0, c0)
             glow.setColorAt(1.0, c1)
@@ -700,7 +716,7 @@ class Wizard(QWidget):
         p.drawText(
             QRectF(34, 204, LEFT_W - 60, 48),
             int(Qt.TextFlag.TextWordWrap),
-            "A quiet place for your pictures.",
+            "Image viewer for Windows",
         )
 
         labels = ("Confirm", "Removing", "Done") if self._uninstall else ("Options", "Installing", "Finish")
@@ -773,9 +789,9 @@ def _centre(window: QWidget) -> None:
         window.move(area.center().x() - window.width() // 2, area.center().y() - window.height() // 2)
 
 
-def run_installer() -> int:
+def run_installer(upgrade: ops.InstallOptions | None = None) -> int:
     app = _make_app()
-    window = Wizard()
+    window = Wizard(upgrade=upgrade)
     _centre(window)
     window.show()
     native.apply_dark_window(window)

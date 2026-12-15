@@ -5,10 +5,12 @@ Kept free of PyQt-widget and Pillow imports so the installer stays small.
 
 from __future__ import annotations
 
+import filecmp
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import winreg
 import zipfile
 from dataclasses import dataclass
@@ -16,19 +18,18 @@ from pathlib import Path
 from typing import Callable
 
 from .. import __version__
+from ..image_types import ASSOC_EXTS
 
 APP_NAME = "Lumina"
 EXE_NAME = "Lumina.exe"
-PROG_ID = "Lumina.Image"
+LEGACY_PROG_ID = "Lumina.Image"
+THUMBNAIL_IID = "{E357FCCD-A995-4576-B01F-234630154E96}"
+THUMBNAIL_CLSID = "{10FAA219-1089-40F9-A891-2D064AEA742C}"
+WIC_THUMBNAIL_CLSID = "{C7657C4A-9F68-40FA-A4DF-96BC08EB3551}"
+THUMBNAIL_DLL = "LuminaThumbnail.dll"
 PUBLISHER = "Lumina"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Lumina"
 CAPABILITIES_KEY = r"Software\Lumina\Capabilities"
-
-# Every extension Lumina can open (superset: plugins decide at runtime).
-ASSOC_EXTS = (
-    ".jpg .jpeg .jpe .jfif .png .webp .gif .bmp .tif .tiff .ico .svg .tga "
-    ".avif .heic .heif .hif .jxl .jp2 .j2k .jpx .qoi .psd .pcx .dds .mpo .icns"
-).split()
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -45,6 +46,7 @@ class InstallOptions:
     start_menu: bool = True
     desktop: bool = True
     associate: bool = True
+    upgrade: bool = False
 
 
 # -- locations ---------------------------------------------------------------
@@ -84,6 +86,36 @@ def payload_size(path: Path | None = None) -> int:
             return sum(info.file_size for info in archive.infolist())
     except (OSError, zipfile.BadZipFile):
         return 0
+
+
+def _read(root: int, key: str, name: str | None = None) -> str:
+    try:
+        with winreg.OpenKey(root, key) as handle:
+            return str(winreg.QueryValueEx(handle, name)[0])
+    except OSError:
+        return ""
+
+
+def registered_installation() -> Path | None:
+    value = _read(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY, "InstallLocation")
+    if not value:
+        return None
+    folder = Path(value).resolve()
+    return folder if (folder / EXE_NAME).is_file() else None
+
+
+def upgrade_options(directory: Path) -> InstallOptions:
+    if directory.resolve() != registered_installation():
+        raise SetupError("This folder is not the registered Lumina installation.")
+    associated = _read(winreg.HKEY_CURRENT_USER, CAPABILITIES_KEY, "ApplicationName") == APP_NAME
+    return InstallOptions(str(directory), start_menu=False, desktop=False,
+                          associate=associated, upgrade=True)
+
+
+def legacy_associations_present() -> bool:
+    user_choices = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts"
+    return any(_read(winreg.HKEY_CURRENT_USER, rf"{user_choices}\{ext}\UserChoice", "ProgId")
+               == LEGACY_PROG_ID for ext in ASSOC_EXTS)
 
 
 # -- install -----------------------------------------------------------------
@@ -126,13 +158,40 @@ def _notify_shell() -> None:
         pass
 
 
+def _prog_id(ext: str) -> str:
+    return f"Lumina.Image.{ext[1:].upper()}"
+
+
+def _thumbnail_name() -> str:
+    return f"LuminaThumbnail-{__version__}.dll"
+
+
 def register_file_types(exe: Path) -> None:
-    """Make Lumina a choosable app for every image type (HKCU, no admin)."""
+    """Offer Lumina per extension and attach its image thumbnail provider."""
+    hkcu = winreg.HKEY_CURRENT_USER
     classes = r"Software\Classes"
     command = f'"{exe}" "%1"'
-    _set(winreg.HKEY_CURRENT_USER, rf"{classes}\{PROG_ID}", None, "Lumina image")
-    _set(winreg.HKEY_CURRENT_USER, rf"{classes}\{PROG_ID}\DefaultIcon", None, f"{exe},0")
-    _set(winreg.HKEY_CURRENT_USER, rf"{classes}\{PROG_ID}\shell\open\command", None, command)
+    dll = exe.with_name(_thumbnail_name())
+    provider = WIC_THUMBNAIL_CLSID
+    if dll.is_file():
+        server = rf"{classes}\CLSID\{THUMBNAIL_CLSID}\InprocServer32"
+        _set(hkcu, server, None, str(dll))
+        _set(hkcu, server, "ThreadingModel", "Apartment")
+        provider = THUMBNAIL_CLSID
+
+    def register_type(prog_id: str, label: str) -> None:
+        key = rf"{classes}\{prog_id}"
+        _set(hkcu, key, None, label)
+        _set(hkcu, key, "FriendlyTypeName", label)
+        _set(hkcu, key, "PerceivedType", "image")
+        _set(hkcu, rf"{key}\DefaultIcon", None, f"{exe},0")
+        _set(hkcu, rf"{key}\shell\open\command", None, command)
+        _set(hkcu, rf"{key}\ShellEx\{THUMBNAIL_IID}", None, provider)
+
+    # Windows protects existing UserChoice records. Keep v1's handler functional
+    # until the user picks Lumina again from Default apps.
+    if _read(hkcu, rf"{classes}\{LEGACY_PROG_ID}\shell\open\command"):
+        register_type(LEGACY_PROG_ID, "Image")
 
     app_key = rf"{classes}\Applications\{EXE_NAME}"
     _set(winreg.HKEY_CURRENT_USER, rf"{app_key}\shell\open\command", None, command)
@@ -146,14 +205,18 @@ def register_file_types(exe: Path) -> None:
         "A fast, frameless image viewer",
     )
     for ext in ASSOC_EXTS:
+        prog_id = _prog_id(ext)
+        register_type(prog_id, f"{ext[1:].upper()} image")
+        open_with = rf"{classes}\{ext}\OpenWithProgids"
+        _delete_value(hkcu, open_with, LEGACY_PROG_ID)
         _set(
-            winreg.HKEY_CURRENT_USER,
-            rf"{classes}\{ext}\OpenWithProgids",
-            PROG_ID,
+            hkcu,
+            open_with,
+            prog_id,
             b"",
             winreg.REG_NONE,
         )
-        _set(winreg.HKEY_CURRENT_USER, rf"{CAPABILITIES_KEY}\FileAssociations", ext, PROG_ID)
+        _set(hkcu, rf"{CAPABILITIES_KEY}\FileAssociations", ext, prog_id)
         _set(winreg.HKEY_CURRENT_USER, rf"{app_key}\SupportedTypes", ext, "")
     _set(
         winreg.HKEY_CURRENT_USER,
@@ -182,6 +245,38 @@ def _register_uninstall(directory: Path, exe: Path, size_kb: int) -> None:
         winreg.SetValueEx(h, "NoRepair", 0, winreg.REG_DWORD, 1)
 
 
+def _replace_app(stage: Path, directory: Path) -> None:
+    """Replace the program files together, restoring the old files if a move fails."""
+    roots = ("_internal", EXE_NAME, _thumbnail_name())
+    backup = Path(tempfile.mkdtemp(prefix=".lumina-backup-", dir=directory.parent))
+    moved: list[str] = []
+    backups: list[str] = []
+    try:
+        for name in roots:
+            incoming, target = stage / name, directory / name
+            if not incoming.exists():
+                continue
+            if (name == _thumbnail_name() and target.is_file()
+                    and filecmp.cmp(incoming, target, shallow=False)):
+                continue
+            if target.exists():
+                target.rename(backup / name)
+                backups.append(name)
+            incoming.rename(target)
+            moved.append(name)
+    except OSError as error:
+        try:
+            for name in reversed(moved):
+                (directory / name).rename(stage / name)
+            for name in reversed(backups):
+                (backup / name).rename(directory / name)
+        except OSError as rollback_error:
+            raise SetupError(f"Setup could not restore the previous files. The backup is at {backup}.") from rollback_error
+        backup.rmdir()
+        raise SetupError("Could not replace the app files. Close Lumina and try again.") from error
+    shutil.rmtree(backup, ignore_errors=True)
+
+
 def install(
     options: InstallOptions,
     progress: Progress = lambda fraction, text: None,
@@ -193,6 +288,8 @@ def install(
         raise SetupError("The installer is missing its application files.")
     directory = Path(options.directory).expanduser()
     exe = directory / EXE_NAME
+    if options.upgrade and directory.resolve() != registered_installation():
+        raise SetupError("This folder is not the registered Lumina installation.")
 
     progress(0.0, "Preparing…")
     try:
@@ -200,29 +297,49 @@ def install(
     except OSError as error:
         raise SetupError(f"Cannot create {directory}:\n{error.strerror or error}") from error
 
-    with zipfile.ZipFile(payload) as archive:
-        members = archive.infolist()
-        total = max(1, sum(m.file_size for m in members))
-        done = 0
-        for member in members:
-            target = directory / member.filename
-            if not str(target.resolve()).startswith(str(directory.resolve())):
-                continue  # never write outside the install folder
-            if member.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with archive.open(member) as source, open(target, "wb") as sink:
-                    shutil.copyfileobj(source, sink, 1024 * 256)
-            except PermissionError as error:
-                raise SetupError(
-                    "Lumina is currently running.\nClose it and try again."
-                ) from error
-            except OSError as error:
-                raise SetupError(f"Could not write {target.name}:\n{error}") from error
-            done += member.file_size
-            progress(0.88 * done / total, f"Copying {member.filename.split('/')[-1]}")
+    from PyQt6.QtCore import QLockFile
+
+    lock = QLockFile(str(directory / ".lumina-install.lock"))
+    if not lock.tryLock():
+        raise SetupError("Lumina Setup is already working in this folder.")
+    try:
+        _install_payload(payload, directory, options, progress)
+    finally:
+        lock.unlock()
+    return exe
+
+
+def _install_payload(payload: Path, directory: Path, options: InstallOptions, progress: Progress) -> None:
+    exe = directory / EXE_NAME
+    try:
+        with tempfile.TemporaryDirectory(prefix=".lumina-stage-", dir=directory.parent) as temp:
+            stage = Path(temp).resolve()
+            with zipfile.ZipFile(payload) as archive:
+                members = archive.infolist()
+                total = max(1, sum(member.file_size for member in members))
+                done = 0
+                for member in members:
+                    relative = Path(member.filename)
+                    if (relative.is_absolute() or any(":" in part for part in relative.parts)
+                            or ".." in relative.parts):
+                        raise SetupError("The installer contains an invalid file path.")
+                    target = stage / relative
+                    if member.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(member) as source, target.open("wb") as sink:
+                        shutil.copyfileobj(source, sink, 1024 * 256)
+                    done += member.file_size
+                    progress(0.82 * done / total, f"Preparing {relative.name}")
+            if not ((stage / EXE_NAME).is_file() and (stage / "_internal").is_dir()):
+                raise SetupError("The installer is missing its application files.")
+            if (stage / THUMBNAIL_DLL).is_file():
+                (stage / THUMBNAIL_DLL).rename(stage / _thumbnail_name())
+            progress(0.87, "Installing application files…")
+            _replace_app(stage, directory)
+    except (OSError, zipfile.BadZipFile) as error:
+        raise SetupError(f"Could not prepare the new Lumina files:\n{error}") from error
 
     progress(0.90, "Creating shortcuts…")
     paths = shortcut_paths()
@@ -236,7 +353,6 @@ def install(
         register_file_types(exe)
     _register_uninstall(directory, exe, total // 1024)
     progress(1.0, "Done")
-    return exe
 
 
 # -- uninstall ---------------------------------------------------------------
@@ -278,8 +394,12 @@ def uninstall(
     progress(0.35, "Removing Windows registration…")
     hkcu = winreg.HKEY_CURRENT_USER
     for ext in ASSOC_EXTS:
-        _delete_value(hkcu, rf"Software\Classes\{ext}\OpenWithProgids", PROG_ID)
-    _delete_tree(hkcu, rf"Software\Classes\{PROG_ID}")
+        open_with = rf"Software\Classes\{ext}\OpenWithProgids"
+        _delete_value(hkcu, open_with, _prog_id(ext))
+        _delete_value(hkcu, open_with, LEGACY_PROG_ID)
+        _delete_tree(hkcu, rf"Software\Classes\{_prog_id(ext)}")
+    _delete_tree(hkcu, rf"Software\Classes\{LEGACY_PROG_ID}")
+    _delete_tree(hkcu, rf"Software\Classes\CLSID\{THUMBNAIL_CLSID}")
     _delete_tree(hkcu, rf"Software\Classes\Applications\{EXE_NAME}")
     _delete_value(hkcu, r"Software\RegisteredApplications", APP_NAME)
     _delete_tree(hkcu, CAPABILITIES_KEY)

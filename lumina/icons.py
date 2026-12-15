@@ -1,11 +1,12 @@
 """Hand-drawn vector icons, icon buttons and pill buttons.
 
-Everything is painted with QPainter so the app needs no image assets and
-stays crisp on any display scale factor.
+Controls are drawn with QPainter. The app mark is shared with the installer.
 """
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from typing import Callable
 
 from PyQt6.QtCore import (
@@ -21,12 +22,10 @@ from PyQt6.QtGui import (
     QColor,
     QFont,
     QIcon,
-    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
-    QPixmap,
 )
 from PyQt6.QtWidgets import QAbstractButton, QSizePolicy, QWidget
 
@@ -271,90 +270,22 @@ def draw_icon(
     painter.restore()
 
 
-def make_app_icon(size: int = 256) -> QIcon:
-    """Programmatic brand mark so the app ships without asset files."""
-    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
-    p = QPainter(image)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-    pad = size * 0.055
-    rect = QRectF(pad, pad, size - pad * 2, size - pad * 2)
-    radius = size * 0.235
-    grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    grad.setColorAt(0.0, QColor("#8FAAFF"))
-    grad.setColorAt(1.0, QColor("#9B84FF"))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(grad)
-    p.drawRoundedRect(rect, radius, radius)
-
-    centre = rect.center()
-    lens = size * 0.215
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    pen = QPen(QColor(10, 12, 18, 225))
-    pen.setWidthF(size * 0.055)
-    p.setPen(pen)
-    p.drawEllipse(centre, lens, lens)
-
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(10, 12, 18, 240))
-    p.drawEllipse(centre, size * 0.068, size * 0.068)
-
-    pen = QPen(QColor(255, 255, 255, 110))
-    pen.setWidthF(size * 0.038)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(pen)
-    p.drawArc(
-        QRectF(centre.x() - lens, centre.y() - lens, lens * 2, lens * 2),
-        50 * 16,
-        62 * 16,
-    )
-    p.end()
-    return QIcon(QPixmap.fromImage(image))
+def make_app_icon() -> QIcon:
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    return QIcon(str(root / "assets" / "lumina-logo.png"))
 
 
 class LogoMark(QWidget):
-    """The gradient lens mark used in the titlebar and the about box."""
+    """Lumina's translucent brand mark at the requested display size."""
 
     def __init__(self, size: int = 26, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._size = size
+        self._icon = make_app_icon()
         self.setFixedSize(size, size)
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        s = self._size
-        rect = QRectF(0.5, 0.5, s - 1, s - 1)
-        grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        grad.setColorAt(0.0, QColor("#93ACFF"))
-        grad.setColorAt(1.0, QColor("#A489FF"))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(grad)
-        p.drawRoundedRect(rect, s * 0.3, s * 0.3)
-
-        centre = rect.center()
-        lens = s * 0.215
-        pen = QPen(QColor(10, 12, 18, 215))
-        pen.setWidthF(s * 0.07)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(centre, lens, lens)
-
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(10, 12, 18, 235))
-        p.drawEllipse(centre, s * 0.075, s * 0.075)
-
-        pen = QPen(QColor(255, 255, 255, 120))
-        pen.setWidthF(s * 0.055)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        p.setPen(pen)
-        p.drawArc(
-            QRectF(centre.x() - lens, centre.y() - lens, lens * 2, lens * 2),
-            50 * 16,
-            60 * 16,
-        )
-        p.end()
+        painter = QPainter(self)
+        self._icon.paint(painter, self.rect())
 
 
 def _hover_anim(widget: QWidget, start: float, end: float, duration: int = 150):
@@ -364,6 +295,13 @@ def _hover_anim(widget: QWidget, start: float, end: float, duration: int = 150):
     anim.setEndValue(end)
     anim.setEasingCurve(QEasingCurve.Type.OutCubic)
     return anim
+
+
+def _paint_focus(painter: QPainter, rect: QRectF, radius: int, focused: bool) -> None:
+    if focused:
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(ACCENT_BRIGHT), 1.5))
+        painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), radius, radius)
 
 
 class IconButton(QAbstractButton):
@@ -399,11 +337,12 @@ class IconButton(QAbstractButton):
 
         self.setFixedSize(size, size)
         self.setCheckable(checkable)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         if tooltip:
             self.setToolTip(tooltip)
+            self.setAccessibleName(tooltip)
 
     # -- animated hover -----------------------------------------------------
     def _get_hover(self) -> float:
@@ -458,6 +397,7 @@ class IconButton(QAbstractButton):
 
         inset = (min(rect.width(), rect.height()) - self._icon_px) / 2
         draw_icon(p, self._icon, rect.adjusted(inset, inset, -inset, -inset), colour)
+        _paint_focus(p, rect, self._radius, self.hasFocus())
         p.end()
 
 
@@ -480,6 +420,7 @@ class PillButton(QAbstractButton):
     ) -> None:
         super().__init__(parent)
         self._text = text
+        self.setAccessibleName(text)
         self._icon = icon
         self._chevron = chevron
         self._variant = variant
@@ -496,12 +437,13 @@ class PillButton(QAbstractButton):
         self.setFont(font)
 
         self.setFixedHeight(height)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         if tooltip:
             self.setToolTip(tooltip)
+            self.setAccessibleName(tooltip)
 
     # -- text ---------------------------------------------------------------
     def text(self) -> str:  # noqa: N802
@@ -509,6 +451,7 @@ class PillButton(QAbstractButton):
 
     def setText(self, text: str) -> None:  # noqa: N802
         self._text = text
+        self.setAccessibleName(text)
         self.updateGeometry()
         self.update()
 
@@ -554,7 +497,7 @@ class PillButton(QAbstractButton):
         accent = self._variant == "accent"
 
         if accent:
-            top = mix("#8DA8FF", ACCENT_BRIGHT, h)
+            top = mix(ACCENT, ACCENT_BRIGHT, h)
             bottom = mix(ACCENT_DEEP, ACCENT, h)
             grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
             grad.setColorAt(0.0, top)
@@ -601,4 +544,5 @@ class PillButton(QAbstractButton):
             chev = QColor(INK) if accent else mix(TEXT_FAINT, label_colour, h)
             draw_icon(p, "chevron-down", QRectF(x + 7, mid - 4.5, 9, 9), chev, 1.9)
 
+        _paint_focus(p, rect, self._radius, self.hasFocus())
         p.end()

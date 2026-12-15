@@ -59,6 +59,10 @@ def main() -> int:
             return _silent(sys.argv[1:])
         from lumina.setup.ui import run_installer
 
+        if sys.argv[1:2] == ["--update"]:
+            if len(sys.argv) != 3:
+                raise ops.SetupError("Choose the registered Lumina installation.")
+            return run_installer(ops.upgrade_options(Path(sys.argv[2])))
         return run_installer()
     except Exception as error:
         _fatal(f"Lumina Setup could not finish.\n\n{error}")

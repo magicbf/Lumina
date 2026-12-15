@@ -1,750 +1,406 @@
-"""The main window: frameless shell, custom titlebar and gallery wiring."""
+"""Lumina's single image-viewer window."""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
-from PyQt6.QtCore import QByteArray, QPoint, QRect, QRectF, QSettings, Qt, QTimer
-from PyQt6.QtGui import (
-    QAction,
-    QColor,
-    QCursor,
-    QGuiApplication,
-    QKeySequence,
-    QPainter,
-    QPixmap,
-)
+from PyQt6.QtCore import QByteArray, QPoint, QSettings, Qt, QTimer
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMainWindow,
-    QMenu,
+    QProgressBar,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from . import native
-from .gallery import CARD_SIZES, GalleryView
-from .icons import IconButton, LogoMark, PillButton, make_app_icon
-from .lightbox import Lightbox
-from .theme import SURFACE, TEXT_DIM, TEXT_FAINT
-from .thumbs import IMAGE_FILTER, IMAGE_SUFFIXES, ThumbnailService
+from .canvas import ImageCanvas
+from .formats import IMAGE_FILTER, IMAGE_SUFFIXES
+from .icons import IconButton, LogoMark, PillButton
+from .theme import ACCENT, SURFACE
 from .ui import AboutDialog, Divider, DropOverlay, ElideLabel, add_action, make_menu
-
-SHADOW = 16
-EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, EDGE_BOTTOM = 1, 2, 4, 8
-SORT_OPTIONS = (
-    ("Name (A–Z)", "name"),
-    ("Date modified (newest)", "date"),
-    ("Size (largest)", "size"),
-    ("File type", "type"),
-)
-
-
-def _mtime(path: str) -> float:
-    try:
-        return os.stat(path).st_mtime
-    except OSError:
-        return 0.0
-
-
-def _size(path: str) -> int:
-    try:
-        return os.stat(path).st_size
-    except OSError:
-        return 0
-
-
-class TitleBar(QFrame):
-    """Draggable custom titlebar with dropdown menus and window buttons."""
-
-    def __init__(self, window: "MainWindow") -> None:
-        super().__init__(window)
-        self.setObjectName("titlebar")
-        self.setFixedHeight(52)
-        self.setMouseTracking(True)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 0, 9, 0)
-        layout.setSpacing(8)
-
-        layout.addWidget(LogoMark(24))
-
-        self.wordmark = QLabel("Lumina")
-        self.wordmark.setObjectName("wordmark")
-        layout.addWidget(self.wordmark)
-        layout.addSpacing(2)
-        layout.addWidget(Divider())
-
-        self.context = ElideLabel("No folder open", Qt.TextElideMode.ElideMiddle)
-        self.context.setObjectName("context")
-        self.context.setFixedWidth(158)
-        self.context.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
-        )
-        layout.addWidget(self.context, 0)
-        layout.addSpacing(6)
-
-        self.file_btn = PillButton("File", chevron=True, height=28, pad=10, font_px=12)
-        self.view_btn = PillButton("View", chevron=True, height=28, pad=10, font_px=12)
-        self.file_btn.clicked.connect(lambda: window.show_file_menu(self.file_btn))
-        self.view_btn.clicked.connect(lambda: window.show_view_menu(self.view_btn))
-        layout.addWidget(self.file_btn)
-        layout.addWidget(self.view_btn)
-        layout.addStretch(1)
-
-        self.min_btn = IconButton("min", size=34, radius=8, tooltip="Minimise")
-        self.max_btn = IconButton("max", size=34, radius=8, tooltip="Maximise")
-        self.close_btn = IconButton("close", size=34, radius=8, danger=True, tooltip="Close")
-        self.min_btn.clicked.connect(window.showMinimized)
-        self.max_btn.clicked.connect(window.toggle_maximised)
-        self.close_btn.clicked.connect(window.close)
-        layout.addWidget(self.min_btn)
-        layout.addWidget(self.max_btn)
-        layout.addWidget(self.close_btn)
-
-    def set_context(self, text: str, tooltip: str = "") -> None:
-        self.context.set_full_text(text)
-        self.context.setToolTip(tooltip or text)
-
-    def set_maximised(self, maximised: bool) -> None:
-        self.max_btn.set_icon("restore" if maximised else "max")
-        self.max_btn.setToolTip("Restore" if maximised else "Maximise")
-
-    # -- window dragging ----------------------------------------------------
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.window().start_drag()
-        super().mousePressEvent(event)
-
-    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.window().toggle_maximised()
-        super().mouseDoubleClickEvent(event)
+from .updates import UpdateController
 
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowFlags(
-            Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setMouseTracking(True)
-        self.setAcceptDrops(True)
-        self.setMinimumSize(880, 600)
         self.setWindowTitle("Lumina")
-        self.setWindowIcon(make_app_icon())
-
+        self.setMinimumSize(580, 360)
+        self.resize(1060, 690)
+        self.setAcceptDrops(True)
         self._settings = QSettings("Lumina", "LuminaViewer")
-        self._thumbs = ThumbnailService(self)
-        self._paths: list[str] = []
-        self._folder: str | None = None
-        self._sort = str(self._settings.value("sort", "name"))
-        size_key = str(self._settings.value("cardSize", "comfortable"))
-        self._card_size_key = size_key if size_key in CARD_SIZES else "comfortable"
-        self._maxed = False
-        self._edge = 0
-        self._viewer_open = False
-        self._was_maximised = False
-        self._was_fullscreen = False
-        self._saved_geometry: QRect | None = None
-        self._pre_fullscreen_max = False
-        self._shadow_cache: tuple[tuple, QPixmap] | None = None
+        self._paths: list[Path] = []
+        self._index = -1
+        self._was_maximized = False
 
+        self.updates = UpdateController(self, self._settings)
         self._build_ui()
-        self._build_actions()
-        self._restore_geometry()
-        self._sync_frame()
-
-        native.apply_dark_window(self)
-        native.set_border_colour(self, "#0f1117")
-
-    # -- construction -------------------------------------------------------
-    def _build_ui(self) -> None:
-        self._shell = QWidget(self)
-        self.setCentralWidget(self._shell)
-        shell_layout = QVBoxLayout(self._shell)
-        shell_layout.setContentsMargins(SHADOW, SHADOW, SHADOW, SHADOW)
-        shell_layout.setSpacing(0)
-
-        self.root = QFrame()
-        self.root.setObjectName("root")
-        shell_layout.addWidget(self.root)
-
-        root_layout = QVBoxLayout(self.root)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-
-        self.titlebar = TitleBar(self)
-        root_layout.addWidget(self.titlebar)
-
-        self.gallery = GalleryView(self._thumbs)
-        self.gallery.set_card_size(CARD_SIZES[self._card_size_key])
-        self.gallery.activated.connect(self._open_for_path)
-        self.gallery.open_folder_requested.connect(self.open_folder)
-        self.gallery.open_image_requested.connect(self.open_image)
-        root_layout.addWidget(self.gallery, 1)
-
-        footer = QFrame()
-        footer.setObjectName("footer")
-        footer.setFixedHeight(34)
-        footer.setStyleSheet(
-            f"QFrame#footer {{ border-top: 1px solid rgba(255,255,255,18);"
-            f" background: transparent; }}"
-        )
-        footer_layout = QHBoxLayout(footer)
-        footer_layout.setContentsMargins(16, 0, 16, 0)
-        footer_layout.setSpacing(10)
-
-        self.count_label = QLabel("No images")
-        self.count_label.setObjectName("footer")
-        footer_layout.addWidget(self.count_label)
-        footer_layout.addWidget(Divider())
-        self.folder_label = ElideLabel("", Qt.TextElideMode.ElideMiddle)
-        self.folder_label.setObjectName("footer")
-        self.folder_label.setMinimumWidth(80)
-        footer_layout.addWidget(self.folder_label, 1)
-
-        hint = QLabel("Drag & drop images  ·  Ctrl+O to open")
-        hint.setObjectName("footer")
-        footer_layout.addWidget(hint)
-        root_layout.addWidget(footer)
-
-        self.drop = DropOverlay(self)
-        self.drop.setGeometry(self.root.geometry())
-
-        self.viewer = Lightbox(self._thumbs, self)
-        self.viewer.closed.connect(self._on_viewer_closed)
-        self.viewer.hide()
-
-        self._update_status()
-
-    def _build_actions(self) -> None:
-        self.act_open_image = QAction("Open image…", self)
-        self.act_open_image.setShortcut(QKeySequence("Ctrl+O"))
-        self.act_open_image.triggered.connect(self.open_image)
-        self.addAction(self.act_open_image)
-
-        self.act_open_folder = QAction("Open folder…", self)
-        self.act_open_folder.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        self.act_open_folder.triggered.connect(self.open_folder)
-        self.addAction(self.act_open_folder)
-
-        self.act_fullscreen = QAction("Full screen", self)
-        self.act_fullscreen.setShortcut(QKeySequence("F11"))
-        self.act_fullscreen.triggered.connect(self.toggle_fullscreen)
-        self.addAction(self.act_fullscreen)
-
-        self.act_reload = QAction("Reload folder", self)
-        self.act_reload.setShortcut(QKeySequence("F5"))
-        self.act_reload.triggered.connect(self._reload_folder)
-        self.addAction(self.act_reload)
-
-        self.act_quit = QAction("Exit", self)
-        self.act_quit.setShortcut(QKeySequence("Ctrl+Q"))
-        self.act_quit.triggered.connect(self.close)
-        self.addAction(self.act_quit)
-
-    def _restore_geometry(self) -> None:
-        saved = self._settings.value("geometry")
-        if isinstance(saved, QByteArray) and not saved.isEmpty():
+        self._bind_shortcuts()
+        saved = self._settings.value("viewerGeometry")
+        if isinstance(saved, QByteArray):
             self.restoreGeometry(saved)
-        else:
-            self.resize(1180, 780)
-            screen = QGuiApplication.primaryScreen()
-            if screen is not None:
-                area = screen.availableGeometry()
-                self.move(
-                    area.center().x() - self.width() // 2,
-                    area.center().y() - self.height() // 2,
-                )
+        native.apply_dark_window(self)
+        native.set_border_colour(self, SURFACE)
 
-    # -- frame / chrome -----------------------------------------------------
-    def _sync_frame(self) -> None:
-        maxed = self.isMaximized() or self.isFullScreen() or self._viewer_open
-        if maxed != self._maxed:
-            self._maxed = maxed
-            self.root.setProperty("maximised", maxed)
-            self.root.style().unpolish(self.root)
-            self.root.style().polish(self.root)
-            margin = 0 if maxed else SHADOW
-            self._shell.layout().setContentsMargins(margin, margin, margin, margin)
-            self.update()
-        self.titlebar.set_maximised(self.isMaximized())
-        self.drop.setGeometry(self.root.geometry())
-
-    def changeEvent(self, event) -> None:  # noqa: N802
-        super().changeEvent(event)
-        if event.type() == event.Type.WindowStateChange:
-            self._sync_frame()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self.viewer.setGeometry(self.rect())
-        self.drop.setGeometry(self.root.geometry())
-
-    def _shadow_pixmap(self) -> QPixmap:
-        """The soft drop shadow, rendered once per size instead of per repaint.
-
-        The window is translucent, so *every* repaint of any child (a hover
-        fade, a thumbnail arriving) also repaints this widget underneath it;
-        drawing 16 anti-aliased rounded rects each time was pure waste.
-        """
-        root_rect = QRect(self.root.mapTo(self, QPoint(0, 0)), self.root.size())
-        dpr = self.devicePixelRatioF()
-        key = (self.width(), self.height(), root_rect.getRect(), dpr)
-        if self._shadow_cache is not None and self._shadow_cache[0] == key:
-            return self._shadow_cache[1]
-
-        pm = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
-        pm.setDevicePixelRatio(dpr)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(Qt.PenStyle.NoPen)
-        rect = root_rect.toRectF()
-        for i in range(SHADOW, 0, -1):
-            t = 1.0 - i / (SHADOW + 1)
-            alpha = int(9 * t * t)
-            if alpha <= 0:
-                continue
-            p.setBrush(QColor(0, 0, 0, alpha))
-            p.drawRoundedRect(rect.adjusted(-i, -i + 5, i, i + 5), 14 + i, 14 + i)
-        p.end()
-        self._shadow_cache = (key, pm)
-        return pm
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        super().paintEvent(event)
-        if self._maxed or self._viewer_open:
+    def start(self, target: str | None = None) -> None:
+        if target and self.open_paths([Path(target)]):
             return
-        dpr = self.devicePixelRatioF()
-        dirty = event.rect()
-        p = QPainter(self)
-        p.drawPixmap(
-            QRectF(dirty),
-            self._shadow_pixmap(),
-            QRectF(dirty.x() * dpr, dirty.y() * dpr, dirty.width() * dpr, dirty.height() * dpr),
+        self.show()
+        if target:
+            self._welcome_hint.setText("No image found. Choose an image to open.")
+
+    def _build_ui(self) -> None:
+        shell = QFrame()
+        shell.setObjectName("viewerShell")
+        self.setCentralWidget(shell)
+        layout = QVBoxLayout(shell)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._build_header())
+
+        self._pages = QStackedWidget()
+        self._pages.addWidget(self._build_welcome())
+        self._pages.addWidget(self._build_stage())
+        layout.addWidget(self._pages, 1)
+        self._footer = self._build_footer()
+        self._footer.hide()
+        layout.addWidget(self._footer)
+        self._drop = DropOverlay(self)
+
+    def _build_header(self) -> QWidget:
+        header = QFrame()
+        header.setObjectName("viewerHeader")
+        header.setFixedHeight(64)
+        row = QHBoxLayout(header)
+        row.setContentsMargins(24, 0, 19, 0)
+        row.setSpacing(11)
+        row.addWidget(LogoMark(30))
+        brand = QLabel("Lumina")
+        brand.setObjectName("viewerBrand")
+        row.addWidget(brand)
+
+        self._title_rule = Divider()
+        self._title_rule.hide()
+        row.addWidget(self._title_rule)
+        title_block = QWidget()
+        title_block.setFixedHeight(35)
+        titles = QVBoxLayout(title_block)
+        titles.setContentsMargins(3, 0, 0, 0)
+        titles.setSpacing(1)
+        self._name = ElideLabel()
+        self._name.setObjectName("viewerFilename")
+        self._folder = ElideLabel()
+        self._folder.setObjectName("viewerSecondary")
+        titles.addWidget(self._name)
+        titles.addWidget(self._folder)
+        row.addWidget(title_block, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._update_button = PillButton("Update available", height=33, variant="accent")
+        self._update_button.clicked.connect(self.updates.offer_update)
+        self._update_button.hide()
+        self.updates.available_changed.connect(self._update_button.setVisible)
+        row.addWidget(self._update_button)
+        self._options = PillButton("Options", chevron=True, height=33)
+        self._options.clicked.connect(self._show_options)
+        row.addWidget(self._options)
+        self._close = IconButton("close", size=36, danger=True, tooltip="Close Lumina (Esc)")
+        self._close.clicked.connect(self.close)
+        row.addWidget(self._close)
+        return header
+
+    def _build_welcome(self) -> QWidget:
+        welcome = QWidget()
+        column = QVBoxLayout(welcome)
+        column.setContentsMargins(24, 26, 24, 26)
+        column.setSpacing(12)
+        center = Qt.AlignmentFlag.AlignHCenter
+        column.addStretch(1)
+        column.addWidget(LogoMark(92), 0, center)
+        title = QLabel("Open an image")
+        title.setObjectName("welcomeTitle")
+        column.addWidget(title, 0, center)
+        self._welcome_hint = QLabel("Drop an image here or choose a file.")
+        self._welcome_hint.setObjectName("welcomeHint")
+        column.addWidget(self._welcome_hint, 0, center)
+        column.addSpacing(10)
+        choose = PillButton("Choose image", icon="image", height=43, font_px=14, variant="accent")
+        choose.clicked.connect(self.open_image)
+        column.addWidget(choose, 0, center)
+        column.addStretch(1)
+        return welcome
+
+    def _build_stage(self) -> QWidget:
+        stage = QWidget()
+        row = QHBoxLayout(stage)
+        row.setContentsMargins(20, 17, 20, 16)
+        row.setSpacing(16)
+        middle = Qt.AlignmentFlag.AlignVCenter
+        previous, self._prev = self._arrow("chevron-left", "Previous image (Left)", -1)
+        row.addWidget(previous, 0, middle)
+
+        image_area = QWidget()
+        surface = QGridLayout(image_area)
+        surface.setContentsMargins(0, 0, 0, 0)
+        self.canvas = ImageCanvas(image_area)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.canvas.imageLoaded.connect(self._refresh_info)
+        self.canvas.zoomChanged.connect(self._zoom_changed)
+        surface.addWidget(self.canvas, 0, 0)
+        self._image_message = QLabel()
+        self._image_message.setObjectName("imageMessage")
+        self._image_message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._image_message.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        surface.addWidget(self._image_message, 0, 0, Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(image_area, 1)
+
+        following, self._next = self._arrow("chevron-right", "Next image (Right)", 1)
+        row.addWidget(following, 0, middle)
+        return stage
+
+    def _arrow(self, icon: str, hint: str, direction: int) -> tuple[QFrame, IconButton]:
+        frame = QFrame()
+        frame.setObjectName("edgeControl")
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(2, 2, 2, 2)
+        button = IconButton(icon, size=47, icon_size=24, radius=11, color=ACCENT, tooltip=hint)
+        button.clicked.connect(lambda: self._step(direction))
+        layout.addWidget(button)
+        return frame, button
+
+    def _build_footer(self) -> QFrame:
+        footer = QFrame()
+        footer.setObjectName("viewerFooter")
+        footer.setFixedHeight(63)
+        row = QHBoxLayout(footer)
+        row.setContentsMargins(24, 0, 22, 0)
+        row.setSpacing(10)
+
+        info = QHBoxLayout()
+        info.setSpacing(9)
+        self._format = QLabel()
+        self._format.setObjectName("viewerFormat")
+        self._details = ElideLabel()
+        self._details.setObjectName("viewerSecondary")
+        info.addWidget(self._format, 0, Qt.AlignmentFlag.AlignVCenter)
+        info.addWidget(self._details, 1)
+        row.addLayout(info, 1)
+
+        position = QHBoxLayout()
+        position.setSpacing(9)
+        self._position = QLabel()
+        self._position.setObjectName("viewerPosition")
+        position.addWidget(self._position)
+        self._progress = QProgressBar()
+        self._progress.setObjectName("viewerProgress")
+        self._progress.setTextVisible(False)
+        self._progress.setAccessibleName("Position in image sequence")
+        self._progress.setFixedSize(55, 3)
+        position.addWidget(self._progress)
+        row.addLayout(position)
+
+        right = QHBoxLayout()
+        right.setSpacing(4)
+        right.addStretch()
+        for glyph, hint, action in (
+            ("minus", "Zoom out (-)", lambda: self.canvas.zoom_by(0.8)),
+            (None, "Zoom level", self._show_zoom_menu),
+            ("plus", "Zoom in (+)", lambda: self.canvas.zoom_by(1.25)),
+            ("fit", "Fit to window (0)", self.canvas.fit),
+        ):
+            if glyph is None:
+                self._zoom = PillButton("100%", height=29, tooltip=hint)
+                self._zoom.setFixedWidth(61)
+                button = self._zoom
+            else:
+                button = IconButton(glyph, size=32, tooltip=hint)
+            button.clicked.connect(action)
+            right.addWidget(button)
+        row.addLayout(right, 1)
+        return footer
+
+    def _bind_shortcuts(self) -> None:
+        for key, action in (
+            ("Escape", self.close),
+            ("Ctrl+Q", self.close),
+            ("Ctrl+O", self.open_image),
+            ("Left", lambda: self._step(-1)),
+            ("Right", lambda: self._step(1)),
+            ("F11", self.toggle_fullscreen),
+            ("0", self.canvas.fit),
+            ("1", self.canvas.actual_size),
+            ("+", lambda: self.canvas.zoom_by(1.25)),
+            ("=", lambda: self.canvas.zoom_by(1.25)),
+            ("-", lambda: self.canvas.zoom_by(0.8)),
+        ):
+            QShortcut(QKeySequence(key), self).activated.connect(action)
+
+    def open_image(self) -> None:
+        start = str(self._paths[self._index].parent) if self._paths else str(Path.home() / "Pictures")
+        selected, _ = QFileDialog.getOpenFileName(self, "Open an image", start, IMAGE_FILTER)
+        if selected:
+            self.open_paths([Path(selected)])
+
+    def open_paths(self, paths: list[Path]) -> bool:
+        if not paths:
+            return False
+        paths = [path.absolute() for path in paths]
+        first = paths[0]
+        if len(paths) == 1:
+            directory = first if first.is_dir() else first.parent
+            try:
+                paths = [
+                    path for path in directory.iterdir()
+                    if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file()
+                ]
+            except OSError:
+                paths = []
+            if first.is_file():
+                if first not in paths:
+                    paths.append(first)
+            elif paths and first.is_dir():
+                first = min(paths, key=lambda path: path.name.casefold())
+            else:
+                return False
+        else:
+            paths = [path for path in paths if path.is_file()]
+            if not paths:
+                return False
+            first = paths[0]
+        had_image = bool(self._paths)
+        self._paths = sorted(dict.fromkeys(paths), key=lambda path: path.name.casefold())
+        self._pages.setCurrentIndex(1)
+        self._footer.show()
+        self._title_rule.show()
+        self._show_image(self._paths.index(first))
+        if not had_image and not self.isFullScreen():
+            self.toggle_fullscreen()
+        return True
+
+    def _show_image(self, index: int, step: int = 1) -> None:
+        self._index = index
+        path = self._paths[index]
+        self.setWindowTitle(f"{path.name} — Lumina")
+        self._name.set_full_text(path.name)
+        self._name.setToolTip(path.name)
+        self._folder.set_full_text(path.parent.name or str(path.parent))
+        self._folder.setToolTip(str(path.parent))
+        self._format.setText(path.suffix[1:].upper())
+        total = len(self._paths)
+        self._position.setText(f"{index + 1} of {total}")
+        self._progress.setRange(0, total)
+        self._progress.setValue(index + 1)
+        self._progress.setVisible(total > 1)
+        self._prev.setEnabled(index > 0)
+        self._next.setEnabled(index + 1 < total)
+        neighbours = [index + step, index - step, index + step * 2]
+        prefetch = [str(self._paths[i]) for i in neighbours if 0 <= i < total]
+        self.canvas.set_image(str(path), prefetch=prefetch)
+        self._refresh_info()
+
+    def _step(self, direction: int) -> None:
+        index = self._index + direction
+        if 0 <= index < len(self._paths):
+            self._show_image(index, direction)
+
+    def _refresh_info(self, *_args) -> None:
+        if self._index < 0:
+            return
+        state = self.canvas.state()
+        self._image_message.setText(
+            "Lumina couldn’t open this image." if state == "failed" else "Loading image…"
         )
-        p.end()
+        self._image_message.setVisible(state in ("loading", "failed"))
+        width, height = self.canvas.source_size()
+        detail = f"{width:,} × {height:,}" if width and height else ""
+        try:
+            size = self._paths[self._index].stat().st_size
+            scaled = f"{size / 1024**2:.1f} MB" if size >= 1024**2 else f"{size / 1024:.1f} KB"
+            detail = "   /   ".join(filter(None, (detail, scaled)))
+        except OSError:
+            pass
+        self._details.set_full_text(detail)
+        self._details.setToolTip(detail)
+        self._zoom_changed(self.canvas.zoom_percent())
 
-    # -- window behaviour ---------------------------------------------------
-    def start_drag(self) -> None:
-        handle = self.windowHandle()
-        if handle is None:
-            return
-        if self.isMaximized():
-            ratio = (QCursor.pos().x() - self.geometry().x()) / max(1, self.width())
-            self.showNormal()
-            self._sync_frame()
-            width = self.width()
-            self.move(
-                int(QCursor.pos().x() - width * ratio),
-                max(0, QCursor.pos().y() - 26),
-            )
-        handle.startSystemMove()
+    def _zoom_changed(self, percent: int) -> None:
+        self._zoom.setText(f"{percent}%")
+        self._zoom.setEnabled(self.canvas.state() == "ready")
 
-    def toggle_maximised(self) -> None:
-        if self.isMaximized():
-            self.showNormal()
-        else:
-            self.showMaximized()
-        self._sync_frame()
+    def _show_zoom_menu(self) -> None:
+        menu = make_menu(self)
+        add_action(menu, "Fit to window", self.canvas.fit)
+        add_action(menu, "Actual size", self.canvas.actual_size)
+        menu.addSeparator()
+        for value in (50, 100, 200, 400):
+            add_action(menu, f"{value}%", lambda _checked, n=value: self.canvas.set_zoom_percent(n))
+        menu.exec(self._zoom.mapToGlobal(QPoint(0, -menu.sizeHint().height() - 6)))
+        menu.deleteLater()
+
+    def _show_options(self) -> None:
+        menu = make_menu(self)
+        add_action(menu, "Open image…", self.open_image, shortcut="Ctrl+O")
+        add_action(menu, "Exit full screen" if self.isFullScreen() else "Full screen",
+                   self.toggle_fullscreen, shortcut="F11")
+        if self._paths:
+            menu.addSeparator()
+            path = str(self._paths[self._index])
+            add_action(menu, "Copy file path", lambda: QApplication.clipboard().setText(path))
+            add_action(menu, "Show in Explorer", lambda: native.reveal_in_explorer(path))
+        menu.addSeparator()
+        automatic = menu.addAction("Automatically check for updates")
+        automatic.setCheckable(True)
+        automatic.setChecked(self.updates.automatic)
+        automatic.toggled.connect(self.updates.set_automatic)
+        add_action(menu, "Check for updates…", lambda: self.updates.check(manual=True))
+        add_action(menu, "About Lumina", lambda: AboutDialog(self).exec())
+        menu.exec(self._options.mapToGlobal(self._options.rect().bottomLeft()))
+        menu.deleteLater()
 
     def toggle_fullscreen(self) -> None:
-        if self._viewer_open:
-            return
         if self.isFullScreen():
-            if self._pre_fullscreen_max:
+            if self._was_maximized:
                 self.showMaximized()
             else:
                 self.showNormal()
         else:
-            self._pre_fullscreen_max = self.isMaximized()
+            self._was_maximized = self.isMaximized()
+            self._settings.setValue("viewerGeometry", self.saveGeometry())
             self.showFullScreen()
-        self._sync_frame()
-
-    def _edge_at(self, pos: QPoint) -> int:
-        zone = 11
-        if self._maxed or self._viewer_open:
-            return 0
-        edges = 0
-        if pos.x() <= zone:
-            edges |= EDGE_LEFT
-        if pos.x() >= self.width() - zone:
-            edges |= EDGE_RIGHT
-        if pos.y() <= zone:
-            edges |= EDGE_TOP
-        if pos.y() >= self.height() - zone:
-            edges |= EDGE_BOTTOM
-        return edges
 
     @staticmethod
-    def _qt_edge(bits: int) -> Qt.Edge:
-        edge = Qt.Edge(0)
-        if bits & EDGE_LEFT:
-            edge |= Qt.Edge.LeftEdge
-        if bits & EDGE_RIGHT:
-            edge |= Qt.Edge.RightEdge
-        if bits & EDGE_TOP:
-            edge |= Qt.Edge.TopEdge
-        if bits & EDGE_BOTTOM:
-            edge |= Qt.Edge.BottomEdge
-        return edge
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        edge = self._edge_at(event.position().toPoint())
-        self._edge = edge
-        if not edge:
-            self.unsetCursor()
-        else:
-            horizontal = bool(edge & (EDGE_LEFT | EDGE_RIGHT))
-            vertical = bool(edge & (EDGE_TOP | EDGE_BOTTOM))
-            if horizontal and vertical:
-                diagonal = EDGE_LEFT | EDGE_TOP
-                if edge in (diagonal, EDGE_RIGHT | EDGE_BOTTOM):
-                    self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-                else:
-                    self.setCursor(Qt.CursorShape.SizeBDiagCursor)
-            elif horizontal:
-                self.setCursor(Qt.CursorShape.SizeHorCursor)
-            elif vertical:
-                self.setCursor(Qt.CursorShape.SizeVerCursor)
-        super().mouseMoveEvent(event)
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self._edge:
-            handle = self.windowHandle()
-            if handle is not None:
-                handle.startSystemResize(self._qt_edge(self._edge))
-                return
-        super().mousePressEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802
-        self._edge = 0
-        self.unsetCursor()
-        super().leaveEvent(event)
-
-    # -- menus --------------------------------------------------------------
-    def show_file_menu(self, button: QWidget) -> None:
-        menu = make_menu(self)
-        menu.addAction(self.act_open_image)
-        menu.addAction(self.act_open_folder)
-        menu.addSeparator()
-
-        recent_menu = make_menu(menu)
-        recent_menu.setTitle("Recent folders")
-        recent = self._recent()
-        if recent:
-            for folder in recent[:8]:
-                action = QAction(os.path.basename(folder.rstrip("\\/")) or folder, recent_menu)
-                action.setToolTip(folder)
-                action.triggered.connect(
-                    lambda _=False, f=folder: self.load_folder(f)
-                )
-                recent_menu.addAction(action)
-            recent_menu.addSeparator()
-            add_action(recent_menu, "Clear list", self._clear_recent)
-        else:
-            add_action(recent_menu, "No recent folders", None, enabled=False)
-        menu.addMenu(recent_menu)
-
-        if self._folder:
-            menu.addAction(self.act_reload)
-        menu.addSeparator()
-        add_action(menu, "About Lumina", self.show_about)
-        menu.addAction(self.act_quit)
-
-        menu.exec(button.mapToGlobal(QPoint(0, button.height() + 7)))
-
-    def show_view_menu(self, button: QWidget) -> None:
-        menu = make_menu(self)
-        sizes = make_menu(menu)
-        sizes.setTitle("Thumbnail size")
-        for label, key in (
-            ("Compact", "compact"),
-            ("Comfortable", "comfortable"),
-            ("Large", "large"),
-        ):
-            mark = "✓  " if key == self._card_size_key else "     "
-            add_action(
-                sizes,
-                f"{mark}{label}",
-                lambda _=False, k=key: self.set_card_size(k),
-            )
-        menu.addMenu(sizes)
-
-        sorts = make_menu(menu)
-        sorts.setTitle("Sort by")
-        for label, key in SORT_OPTIONS:
-            mark = "✓  " if key == self._sort else "     "
-            add_action(
-                sorts,
-                f"{mark}{label}",
-                lambda _=False, k=key: self.set_sort(k),
-            )
-        menu.addMenu(sorts)
-        menu.addSeparator()
-        menu.addAction(self.act_fullscreen)
-        menu.exec(button.mapToGlobal(QPoint(0, button.height() + 7)))
-
-    def show_about(self) -> None:
-        dialog = AboutDialog(self)
-        native.apply_dark_window(dialog)
-        dialog.exec()
-
-    def _clear_recent(self) -> None:
-        self._settings.setValue("recent", [])
-        self._settings.sync()
-
-    def _recent(self) -> list[str]:
-        value = self._settings.value("recent", [])
-        if value is None:
-            return []
-        if isinstance(value, str):
-            return [value] if value else []
-        try:
-            return [str(item) for item in value]
-        except TypeError:
-            return []
-
-    # -- collections --------------------------------------------------------
-    def open_folder(self) -> None:
-        start = self._folder or str(Path.home() / "Pictures")
-        folder = QFileDialog.getExistingDirectory(
-            self, "Open a folder of images", start
-        )
-        if folder:
-            self.load_folder(folder)
-
-    def _reload_folder(self) -> None:
-        if self._folder:
-            self.load_folder(self._folder)
-
-    def load_folder(self, folder: str, *, select: str | None = None) -> None:
-        paths = self._scan_folder(folder)
-        self._folder = folder
-        self._paths = self._sort_paths(paths)
-        self._remember_folder(folder)
-        self._refresh_collection()
-        if select:
-            try:
-                index = self._paths.index(select)
-            except ValueError:
-                index = 0
-            self._open_viewer(index)
-
-    def _scan_folder(self, folder: str) -> list[str]:
-        found: list[str] = []
-        try:
-            for entry in os.scandir(folder):
-                if not entry.is_file():
-                    continue
-                if os.path.splitext(entry.name)[1].lower() in IMAGE_SUFFIXES:
-                    found.append(entry.path)
-        except OSError:
-            return []
-        return found
-
-    def _sort_paths(self, paths: list[str]) -> list[str]:
-        if self._sort == "date":
-            return sorted(paths, key=_mtime, reverse=True)
-        if self._sort == "size":
-            return sorted(paths, key=_size, reverse=True)
-        if self._sort == "type":
-            return sorted(
-                paths,
-                key=lambda p: (
-                    os.path.splitext(p)[1].lower(),
-                    os.path.basename(p).lower(),
-                ),
-            )
-        return sorted(paths, key=lambda p: os.path.basename(p).lower())
-
-    def _refresh_collection(self) -> None:
-        self.gallery.set_paths(self._paths)
-        self._update_status()
-        if self._folder:
-            name = os.path.basename(self._folder.rstrip("\\/")) or self._folder
-            self.titlebar.set_context(name, self._folder)
-        else:
-            self.titlebar.set_context("No folder open")
-
-    def _update_status(self) -> None:
-        count = len(self._paths)
-        if count:
-            self.count_label.setText(
-                f"{count} image" + ("" if count == 1 else "s")
-            )
-        else:
-            self.count_label.setText("No images")
-        self.folder_label.set_full_text(self._folder or "")
-        self.folder_label.setToolTip(self._folder or "")
-
-    def _remember_folder(self, folder: str) -> None:
-        recent = [f for f in self._recent() if f != folder]
-        recent.insert(0, folder)
-        self._settings.setValue("recent", recent[:8])
-        self._settings.sync()
-
-    def set_card_size(self, key: str) -> None:
-        if key not in CARD_SIZES:
-            return
-        self._card_size_key = key
-        self.gallery.set_card_size(CARD_SIZES[key])
-        self._settings.setValue("cardSize", key)
-
-    def set_sort(self, key: str) -> None:
-        if key == self._sort:
-            return
-        self._sort = key
-        self._settings.setValue("sort", key)
-        if self._paths:
-            self._paths = self._sort_paths(self._paths)
-            self._refresh_collection()
-
-    def open_path(self, path: str) -> None:
-        """Open a specific file from the command line, with its folder around it."""
-        path = os.path.abspath(path)
-        if not os.path.isfile(path):
-            if os.path.isdir(path):
-                self.load_folder(path)
-            return
-        folder = os.path.dirname(path)
-        self._folder = folder
-        self._paths = self._sort_paths(self._scan_folder(folder))
-        if path not in self._paths:
-            self._paths.append(path)
-        self._remember_folder(folder)
-        self._refresh_collection()
-        self._open_viewer(self._paths.index(path))
-
-    def open_image(self) -> None:
-        start = self._folder or str(Path.home() / "Pictures")
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Open an image", start, IMAGE_FILTER
-        )
-        if not path:
-            return
-        folder = os.path.dirname(path)
-        self._folder = folder
-        self._paths = self._sort_paths(self._scan_folder(folder))
-        if path not in self._paths:
-            self._paths.append(path)
-        self._remember_folder(folder)
-        self._refresh_collection()
-        self._open_viewer(self._paths.index(path))
-
-    # -- viewer -------------------------------------------------------------
-    def _open_for_path(self, path: str) -> None:
-        try:
-            index = self._paths.index(path)
-        except ValueError:
-            return
-        self._open_viewer(index)
-
-    def _open_viewer(self, index: int) -> None:
-        if not self._paths:
-            return
-        index = max(0, min(len(self._paths) - 1, index))
-        if self._viewer_open:
-            self.viewer.open_at(self._paths, index)
-            return
-        self._was_fullscreen = self.isFullScreen()
-        self._was_maximised = self.isMaximized()
-        self._saved_geometry = self.geometry()
-        self._viewer_open = True
-        self.root.hide()
-        self.drop.hide()
-        self._sync_frame()
-        self.showFullScreen()
-        self.viewer.setGeometry(self.rect())
-        self.viewer.open_at(self._paths, index)
-        self.viewer.raise_()
-        name = os.path.basename(self._paths[index])
-        self.setWindowTitle(f"{name} — Lumina")
-
-    def _on_viewer_closed(self) -> None:
-        self._viewer_open = False
-        self.root.show()
-        if self._was_fullscreen:
-            self.showFullScreen()
-        elif self._was_maximised:
-            self.showMaximized()
-        else:
-            self.showNormal()
-            if self._saved_geometry is not None:
-                self.setGeometry(self._saved_geometry)
-        self.setWindowTitle("Lumina")
-        self._sync_frame()
-        self.gallery.setFocus()
-
-    # -- drag & drop --------------------------------------------------------
-    def _drop_targets(self, mime) -> list[str]:
-        if not mime.hasUrls():
-            return []
-        result = []
-        for url in mime.urls():
-            if not url.isLocalFile():
-                continue
-            path = url.toLocalFile()
-            if os.path.isdir(path):
-                result.append(path)
-            elif os.path.splitext(path)[1].lower() in IMAGE_SUFFIXES:
-                result.append(path)
-        return result
+    def _dropped_paths(mime) -> list[Path]:
+        return [Path(url.toLocalFile()) for url in mime.urls()
+                if url.isLocalFile() and Path(url.toLocalFile()).is_file()]
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if self._viewer_open:
-            return
-        if self._drop_targets(event.mimeData()):
-            event.acceptProposedAction()
-            self.drop.setGeometry(self.root.geometry())
-            self.drop.show()
-            self.drop.raise_()
-
-    def dragMoveEvent(self, event) -> None:  # noqa: N802
-        if self._drop_targets(event.mimeData()):
+        if self._dropped_paths(event.mimeData()):
+            self._drop.setGeometry(self.rect())
+            self._drop.show()
+            self._drop.raise_()
             event.acceptProposedAction()
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
-        self.drop.hide()
-        super().dragLeaveEvent(event)
+        self._drop.hide()
 
     def dropEvent(self, event) -> None:  # noqa: N802
-        self.drop.hide()
-        targets = self._drop_targets(event.mimeData())
-        if not targets:
-            return
-        event.acceptProposedAction()
-        folders = [t for t in targets if os.path.isdir(t)]
-        if folders:
-            self.load_folder(folders[0])
-            return
-        images = self._sort_paths(targets)
-        self._folder = os.path.dirname(images[0])
-        self._paths = images
-        self._refresh_collection()
-        self._open_viewer(0)
-
-    # -- shortcuts / lifecycle ---------------------------------------------
-    def keyPressEvent(self, event) -> None:  # noqa: N802
-        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
-            self.toggle_fullscreen()
-            return
-        super().keyPressEvent(event)
+        self._drop.hide()
+        paths = self._dropped_paths(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            QTimer.singleShot(0, lambda: self.open_paths(paths) if self.isVisible() else None)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self.isFullScreen():
-            self.showNormal()
-        self._settings.setValue("geometry", self.saveGeometry())
-        self._settings.setValue("sort", self._sort)
-        self._settings.setValue("cardSize", self._card_size_key)
-        self._settings.sync()
-        self._thumbs.shutdown()
+        if not self.isFullScreen():
+            self._settings.setValue("viewerGeometry", self.saveGeometry())
+        self.canvas.release()
+        self.updates.stop()
         super().closeEvent(event)
