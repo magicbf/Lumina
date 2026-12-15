@@ -56,6 +56,11 @@ def _run() -> int:
 
 
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--cleanup-update":
+        from lumina.update_files import remove_after_setup
+
+        return 0 if remove_after_setup(sys.argv[2]) else 1
+
     if sys.argv[1:2] == ["--thumbnail"]:
         from lumina.thumbnail import main as render_thumbnail
 

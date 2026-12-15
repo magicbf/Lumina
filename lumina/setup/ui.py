@@ -6,6 +6,7 @@ so Setup looks like part of Lumina rather than a generic wizard.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import subprocess
@@ -62,6 +63,7 @@ from ..theme import (
     base_qss,
     pick_ui_font,
 )
+from ..update_files import temporary_installer
 from . import ops
 
 WIDTH, HEIGHT = 820, 540
@@ -652,6 +654,19 @@ class Wizard(QWidget):
             return
         if self._removal_dir is not None and self.stack.currentIndex() == PAGE_DONE:
             ops.schedule_folder_removal(self._removal_dir)
+        if self._upgrade and self._exe and getattr(sys, "frozen", False):
+            download = temporary_installer(sys.executable)
+            if download is not None:
+                try:
+                    subprocess.Popen(
+                        [str(self._exe), "--cleanup-update", str(download)],
+                        cwd=str(self._exe.parent),
+                        env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                        creationflags=ops.NO_WINDOW,
+                        close_fds=True,
+                    )
+                except OSError:
+                    logging.getLogger(__name__).exception("Could not start update cleanup")
         super().closeEvent(event)
         QApplication.quit()
 

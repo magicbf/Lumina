@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -13,12 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from PyQt6.QtCore import QObject, QSettings, QTemporaryFile, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QObject, QSettings, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PyQt6.QtWidgets import QMessageBox, QProgressDialog
 
 from . import __version__
+from .update_files import DOWNLOAD_PREFIX, temporary_installer
 
 RELEASE_PAGE = "https://github.com/magicbf/Lumina/releases"
 LATEST_RELEASE = "https://api.github.com/repos/magicbf/Lumina/releases/latest"
@@ -27,6 +29,7 @@ MAX_INSTALLER_BYTES = 500 * 1024**2
 MAX_METADATA_BYTES = 1024**2
 AUTO_UPDATE = "autoCheckForUpdates"
 PENDING_INSTALLER = "downloadedInstaller"
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -123,8 +126,8 @@ class UpdateController(QObject):
         value = self._settings.value(PENDING_INSTALLER, "", type=str)
         if not value:
             return
-        path = Path(value)
-        if path.parent == Path(tempfile.gettempdir()) and re.fullmatch(r"Lumina-Update-[\w-]+\.exe", path.name):
+        path = temporary_installer(value)
+        if path is not None:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
@@ -226,12 +229,15 @@ class UpdateController(QObject):
         box.deleteLater()
 
     def _download(self, release: Release, folder: Path) -> None:
-        pattern = str(Path(tempfile.gettempdir()) / "Lumina-Update-XXXXXX.exe")
-        installer = QTemporaryFile(pattern, self)
-        if not installer.open():
-            installer.deleteLater()
+        try:
+            installer = tempfile.NamedTemporaryFile(prefix=DOWNLOAD_PREFIX, suffix=".part",
+                                                    delete=False)
+        except OSError:
+            LOGGER.exception("Could not create the update download")
             QMessageBox.warning(self._window, "Lumina updates", "Couldn’t save the installer.")
             return
+        partial = Path(installer.name)
+        executable = partial.with_suffix(".exe")
 
         progress = QProgressDialog("Downloading the Lumina update…", "Cancel",
                                    0, release.size, self._window)
@@ -263,12 +269,16 @@ class UpdateController(QObject):
             chunk = bytes(reply.readAll()) if reply.isOpen() else b""
             if not chunk or cancelled or write_failed:
                 return
-            saved += len(chunk)
-            if saved > release.size or installer.write(chunk) != len(chunk):
+            try:
+                if saved + len(chunk) > release.size or installer.write(chunk) != len(chunk):
+                    raise OSError("Unexpected update download size")
+            except OSError:
                 write_failed = True
+                LOGGER.exception("Could not write the update download")
                 if reply.isRunning():
                     reply.abort()
                 return
+            saved += len(chunk)
             sha256.update(chunk)
             progress.setValue(saved)
 
@@ -278,36 +288,44 @@ class UpdateController(QObject):
             reply.abort()
 
         def finished() -> None:
+            nonlocal write_failed
             drain()
             self._download_reply = None
             progress.hide()
             progress.deleteLater()
             reply.deleteLater()
+            try:
+                # Close the OS handle before publishing the verified file as an executable.
+                installer.close()
+            except OSError:
+                write_failed = True
+                LOGGER.exception("Could not close the update download")
             if self._stopping or cancelled:
-                installer.deleteLater()
+                self._discard_download(partial)
                 return
             if (write_failed or reply.error() != QNetworkReply.NetworkError.NoError
-                    or saved != release.size or sha256.hexdigest() != release.digest
-                    or not installer.flush()):
-                installer.deleteLater()
+                    or saved != release.size or sha256.hexdigest() != release.digest):
+                self._discard_download(partial)
                 QMessageBox.warning(self._window, "Lumina updates",
                                     "Couldn’t verify the installer. Try downloading the update again.")
                 return
 
-            path = installer.fileName()
-            installer.close()
+            try:
+                partial.rename(executable)
+            except OSError as error:
+                self._discard_download(partial)
+                self._launch_failed(release, error)
+                return
             try:
                 environment = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
-                subprocess.Popen([path, "--update", str(folder)], cwd=str(folder),
+                subprocess.Popen([str(executable), "--update", str(folder)], cwd=str(folder),
                                  env=environment, close_fds=True)
-            except OSError:
-                installer.deleteLater()
-                QMessageBox.warning(self._window, "Lumina updates", "Couldn’t open Lumina Setup.")
+            except OSError as error:
+                self._discard_download(executable)
+                self._launch_failed(release, error)
                 return
-            installer.setAutoRemove(False)
-            self._settings.setValue(PENDING_INSTALLER, path)
+            self._settings.setValue(PENDING_INSTALLER, str(executable))
             self._settings.sync()
-            installer.deleteLater()
             self._window.close()
 
         progress.canceled.connect(cancel)
@@ -315,3 +333,23 @@ class UpdateController(QObject):
         reply.readyRead.connect(drain)
         reply.finished.connect(finished)
         progress.show()
+
+    @staticmethod
+    def _discard_download(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            LOGGER.exception("Could not remove the temporary update file")
+
+    def _launch_failed(self, release: Release, error: OSError) -> None:
+        LOGGER.exception("Could not launch the verified Lumina installer")
+        box = QMessageBox(QMessageBox.Icon.Warning, "Lumina updates",
+                          "Windows couldn’t open Lumina Setup.", parent=self._window)
+        box.setInformativeText("Open the GitHub release to download and run the installer manually.")
+        box.setDetailedText(str(error))
+        notes = box.addButton("View release", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if box.clickedButton() is notes:
+            QDesktopServices.openUrl(QUrl(release.page))
+        box.deleteLater()
